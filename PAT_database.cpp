@@ -2,168 +2,25 @@
  * @file PAT_database.cpp
  * @brief Minimal SQLite C/C++ API Wrapper & Pipeline Library for PAT Telemtery Database(s)
  * @authors Jumana Schmidt
- *  Updated: 08-13-2026
+ *  Updated: 08-22-2026
  * 
  * 
  * 
  */
 
-
-// #define TX
-// #define RX
-// #define MAIN
-#define PUSH_BATCH_SIZE     512
-#define RINGBUFF_SIZE       4096
-
-#include "PAT_database.hpp"
-
-enum class DatabaseLocation : uint8_t {
-    TX, 
-    RX, 
-    MAIN
-};
-
-enum class SQLiteDataType : uint8_t{
-    TYPE_INT,               // SQLite data type #1 (only 5 types)
-    TYPE_REAL,              // #2
-    TYPE_TEXT,              // #3
-    TYPE_BLOB,              // #4
-    TYPE_NULL               // #5
-
-};
-
-/// WARNING: Blob (const void* data;) & Text (const char* text;) datatypes are just pointers to memory and needs to be valid/managed
-struct SQLiteEntity {
-    SQLiteDataType type;
-    const char* name;                   // Telemetry metric entity name/column in db (ex. errorX)
-
-    union {
-        sqlite3_int64 integer;          // Metric value (type #1)
-        double real;                    // (#2)
-        const char* text;               // (#3)
-
-        struct {
-            const void* data;
-            sqlite3_uint64 size;
-        } blob;                         // (#4)       
-    } value;
-    // NULL (#5)
-};
- 
-enum class TelemetryTable : uint8_t {   // Control loop: db table name
-    Inner,
-    Outer
-};
-
-struct TelemetryPrimaryRowKey           // Unique row identifier (composite primary key): "PRIMARY KEY(node_type, instance_id, inner_loop_count)" 
-{
-    DatabaseLocation nodeType;          // Storage location : RX, TX, MAIN        
-    sqlite3_int64 instanceId;           // Testing instance #   (UNIQUE)
-    sqlite3_int64 loopCount;            // Control loop count # (UNIQUE)
-};
-
-struct TelemetryData {              // Single telemtry metric in database:
-    SQLiteEntity field;             // SQLite object (metric/column name, value, & data type)
-    TelemetryTable table;           // Which table it belongs to: outer or inner loop
-
-    TelemetryPrimaryRowKey rowIdx;  // row value (node_type, instance_id, inner_loop_count)
-
-
-    // std::string tableName;
-    // std::string rowName;
-
-    // sqlite3_int64 rowIdx = 0;
-
-
-};
-
-/**
- * @brief Single Producer Single Consumer (SPSC) Ring Buffer/Queue for local inner and outer control loops
- * NOTE: Strict ownership indices & size avoid mutex locks, semaphores, or any hangs w/ multiple threads. FIFO
- */
-
- class RingBuffer
- {
- private:
-    static constexpr int size = RINGBUFF_SIZE;
-    std::array<TelemetryData, size> data;
-    alignas(64) std::atomic<int> readIdx = 0;      // write Tail
-    alignas(64) std::atomic<int> writeIdx = 0;     // read Head
-
- public:
-    bool pushRingBuff(const TelemetryData& value){
-        int write = writeIdx.load(std::memory_order_relaxed);
-
-        int next = (write + 1) % size;
-
-        if(next == readIdx.load(std::memory_order_acquire)){           // full buffer: read head = write tail
-            return false;
-        }
-
-        data[write] = value;
-        writeIdx.store(next, std::memory_order_release);
-        return true;
-    }
-
-    bool popRingBuff(TelemetryData& value){
-        int read = readIdx.load(std::memory_order_relaxed);
-        
-        if(read == writeIdx.load(std::memory_order_acquire)){          // empty buffer
-            return false;
-        }
-
-        value = data[read];
-        readIdx.store((read + 1) % size, std::memory_order_release);
-        return true;
-    }
- }; 
-
-/**
- * @brief Telemetry Database Creation/Management for PAT (FSM, camera, & gimbal)
- * NOTE: RX & TX raspberry pi nodes push data from each inner & outer loops to large ring buffer. A separate thread then pushes
- *       batched data to local database. Python code then pushes to another main server & saves inner & outer loop for each node
- *       to main database.
- */
-class TelemetryDatabase
-{
-private:
-    sqlite3* db = nullptr;
-    DatabaseLocation node;
-
-    RingBuffer innerLoopRing;
-    RingBuffer outerLoopRing;
-
-    // std::queue<SQLiteEntity> innerLoopQueue;
-    // std::queue<SQLiteEntity> outerLoopQueue;
-
-    int openDb(const std::string& filepath);
-    int closeDb();
-    int deleteDb(const std::string& filepath);
-    int deleteTable(const std::string& tableName);
-
-    int bindSQLiteEntity(sqlite3_stmt* stmt, int idx, const SQLiteEntity& entity);      // SQLite query helper
-
-public:
-    TelemetryDatabase(const std::string& filepathDb, const std::string& filepathDDL);
-    ~TelemetryDatabase();
-    
-    int initializeSchema(const std:: string& DDLfilepath);
-
-    int upsertMetricData(const TelemetryData& data);                // Edit database: append new data
-    bool pushTelBuff(const TelemetryData& data);                    // Push data to local ring buffer queue
-    int popTelBuff(RingBuffer& ring);                               // Pop data from local ring buffer queue to db
-    int startTelLog();                                              // Loop writing to database from ring buffer queue (calls popTelBuff)
-
-
-};
+ #include "PAT_database.hpp"
 
 TelemetryDatabase::TelemetryDatabase(const std::string& filepathDb, const std::string& filepathDDL)
 {
     int sqlStatus = openDb(filepathDb);
     if(sqlStatus != SQLITE_OK){
         std::cerr << "Error: Failed to open database at " << filepathDb << "\n" << "SQL Error:" << sqlStatus << std::endl;
+        return;
     }
-
+    /// NOTE:
+    // WAL: commit is an append, not a rollback-journal round trip, and the Python
+    // uplink can read while we write. synchronous=NORMAL means a commit does not
+    // fsync -- a power cut loses the last few commits but cannot corrupt the file.
     sqlite3_exec(db, "PRAGMA journal_mode=WAL;"
                      "PRAGMA synchronous=NORMAL;"
                      "PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
@@ -174,6 +31,11 @@ TelemetryDatabase::TelemetryDatabase(const std::string& filepathDb, const std::s
 
 TelemetryDatabase::~TelemetryDatabase()
 {
+    for(auto& kv : innerStatements) sqlite3_finalize(kv.second);            // Statements MUST be finalized before close, or sqlite3_close returns SQLITE_BUSY
+    for(auto& kv : outerStatements) sqlite3_finalize(kv.second);
+    innerStatements.clear();
+    outerStatements.clear();
+
     if(db != nullptr){
         closeDb();
         db = nullptr;
@@ -257,48 +119,74 @@ int TelemetryDatabase::deleteTable(const std::string& tableName){
 /// @param entity : Telemetry field containing the SQLite data type and value
 /// @return SQLite status code
 int TelemetryDatabase::bindSQLiteEntity(sqlite3_stmt* stmt, int idx, const SQLiteEntity& entity){
-    switch (entity.type)
+    switch(entity.type)
     {
         case SQLiteDataType::TYPE_INT:
-            return sqlite3_bind_int64(
-                stmt,
-                idx,
-                entity.value.integer
-            );
+            return sqlite3_bind_int64(stmt, idx, entity.value.integer);
 
         case SQLiteDataType::TYPE_REAL:
-            return sqlite3_bind_double(
-                stmt,
-                idx,
-                entity.value.real
-            );
+            return sqlite3_bind_double(stmt, idx, entity.value.real);
 
         case SQLiteDataType::TYPE_TEXT:
-            return sqlite3_bind_text(
-                stmt,
-                idx,
-                entity.value.text,
-                -1,
-                SQLITE_TRANSIENT
-            );
+            return sqlite3_bind_text(stmt, idx, entity.value.text, -1, SQLITE_TRANSIENT);
 
         case SQLiteDataType::TYPE_BLOB:
-            return sqlite3_bind_blob64(
-                stmt,
-                idx,
-                entity.value.blob.data,
-                entity.value.blob.size,
-                SQLITE_TRANSIENT
-            );
+            return sqlite3_bind_blob64(stmt, idx, entity.value.blob.data, entity.value.blob.size, SQLITE_TRANSIENT);
 
         case SQLiteDataType::TYPE_NULL:
-            return sqlite3_bind_null(
-                stmt,
-                idx
-            );
+            return sqlite3_bind_null(stmt, idx);
     }
 
     return SQLITE_MISUSE;
+}
+
+/// @brief Return the cached prepared statement for this metric, building it on first use.
+/// @param data : Telemetry metric (its name + table select the statement)
+/// @return Prepared statement, or nullptr if preparation failed
+sqlite3_stmt* TelemetryDatabase::getMetricStatement(const TelemetryData& data){
+    // ------- Convert enum values to sqlite readable string ------------
+    const char* tableName;                          // For composite primary key/row's name
+    const char* loopName;
+
+    std::unordered_map<std::string, sqlite3_stmt*>* cache;
+
+    if(data.table == TelemetryTable::Inner){
+        tableName = "InnerLoopTel";
+        loopName  = "inner_loop_count";
+        cache     = &innerStatements;
+    } else {
+        tableName = "OuterLoopTel";
+        loopName  = "outer_loop_count";
+        cache     = &outerStatements;
+    }
+
+    // Check whether this metric already has a prepared statement
+    auto it = cache->find(data.field.name);
+    if(it != cache->end()){
+        return it->second;
+    }
+
+    // First time we've seen this metric: build and prepare its SQL once.
+    // Insert a new row if necessary; if the row exists, only fill this field if NULL.
+    std::string sql =
+        "INSERT INTO \"" + std::string(tableName) +
+        "\" (\"node_type\", \"instance_id\", \"" + loopName + "\", \"" + data.field.name +
+        "\") VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(\"node_type\", \"instance_id\", \"" + loopName +
+        "\") DO UPDATE SET \"" + data.field.name + "\" = excluded.\"" + data.field.name +
+        "\" WHERE \"" + data.field.name + "\" IS NULL;";
+
+    sqlite3_stmt* stmt = nullptr;
+    int status = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
+
+    if(status != SQLITE_OK){
+        std::cerr << "Error: prepare failed for \"" << data.field.name << "\": "
+                  << sqlite3_errmsg(db) << std::endl;
+        return nullptr;
+    }
+
+    (*cache)[data.field.name] = stmt;
+    return stmt;
 }
 
 /// @brief Append (UPDATE) or Create (INSERT) new row: add new data to existing telemetry metric's database entity (ex. errorX) or create new entity
@@ -310,129 +198,40 @@ int TelemetryDatabase::upsertMetricData(const TelemetryData& data){
         return SQLITE_MISUSE;
     }
 
-    // ------- Convert enum values to sqlite readable string ------------
-    const char* tableName;                          // For composite primary key/row's name
-    const char* loopName;
-
-    switch (data.table)
-    {
-        case TelemetryTable::Inner:
-            tableName = "InnerLoopTel";
-            loopName = "inner_loop_count";
-            break;
-
-        case TelemetryTable::Outer:
-            tableName = "OuterLoopTel";
-            loopName = "outer_loop_count";
-            break;
-
-        default:
-            return SQLITE_MISUSE;
-    }
-
-
     // Convert node enum to database TEXT
     const char* nodeName;
 
-    switch (data.rowIdx.nodeType)
+    switch(data.rowIdx.nodeType)
     {
-        case DatabaseLocation::TX:
-            nodeName = "TX";
-            break;
-
-        case DatabaseLocation::RX:
-            nodeName = "RX";
-            break;
-
-        case DatabaseLocation::MAIN:
-            nodeName = "MAIN";
-            break;
-
-        default:
-            return SQLITE_MISUSE;
+        case DatabaseLocation::TX:   nodeName = "TX";   break;
+        case DatabaseLocation::RX:   nodeName = "RX";   break;
+        case DatabaseLocation::MAIN: nodeName = "MAIN"; break;
+        default: return SQLITE_MISUSE;
     }
 
-
-    /// Note: Insert a new row if necessary.
-    // If row already exists, only fill this field if it is NULL.
-    std::string sql =
-        "INSERT INTO \"" + std::string(tableName) + "\" (\"node_type\", \"instance_id\", \"" + loopName + "\", \"" + data.field.name +
-        "\") VALUES (?, ?, ?, ?) "
-
-        "ON CONFLICT(\"node_type\", \"instance_id\", \"" + loopName +
-        "\") DO UPDATE SET \"" + data.field.name + "\" = excluded.\"" + data.field.name +
-        "\" WHERE \"" + data.field.name + "\" IS NULL;";
-
-
-    sqlite3_stmt* stmt = nullptr;
-
-    int status = sqlite3_prepare_v2(
-        db,
-        sql.c_str(),
-        -1,
-        &stmt,
-        nullptr
-    );
-    
-    if(status != SQLITE_OK){
-        return status;
+    sqlite3_stmt* stmt = getMetricStatement(data);
+    if(stmt == nullptr){
+        return sqlite3_errcode(db);
     }
 
-    // node_type
-    status = sqlite3_bind_text(
-        stmt,
-        1,
-        nodeName,
-        -1,
-        SQLITE_STATIC
-    );
+    // Statements are reused forever, so every exit path below must leave this one clean.
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
 
-    if(status != SQLITE_OK){
-        sqlite3_finalize(stmt);
-        return status;
-    }
+    int status = sqlite3_bind_text(stmt, 1, nodeName, -1, SQLITE_STATIC);       // #1 node_type
+    if(status != SQLITE_OK){ sqlite3_reset(stmt); return status; }
 
+    status = sqlite3_bind_int64(stmt, 2, data.rowIdx.instanceId);               // #2 instance_id
+    if(status != SQLITE_OK){ sqlite3_reset(stmt); return status; }
 
-    // instance_id
-    status = sqlite3_bind_int64(
-        stmt,
-        2,
-        data.rowIdx.instanceId
-    );
+    status = sqlite3_bind_int64(stmt, 3, data.rowIdx.loopCount);                // #3 loop_count
+    if(status != SQLITE_OK){ sqlite3_reset(stmt); return status; }
 
-    if(status != SQLITE_OK){
-        sqlite3_finalize(stmt);
-        return status;
-    }
-
-    // inner_loop_count or outer_loop_count
-    status = sqlite3_bind_int64(
-        stmt,
-        3,
-        data.rowIdx.loopCount
-    );
-
-    if(status != SQLITE_OK){
-        sqlite3_finalize(stmt);
-        return status;
-    }
-
-
-    // Actual telemetry metric
-    status = bindSQLiteEntity(
-        stmt,
-        4,
-        data.field
-    );
-
-    if(status != SQLITE_OK){
-        sqlite3_finalize(stmt);
-        return status;
-    }
+    status = bindSQLiteEntity(stmt, 4, data.field);                             // #4 telemetry value
+    if(status != SQLITE_OK){ sqlite3_reset(stmt); return status; }
 
     status = sqlite3_step(stmt);
-    sqlite3_finalize(stmt);
-
+    sqlite3_reset(stmt);                                                         // reuse stmt & don't finalize
 
     return status == SQLITE_DONE ? SQLITE_OK : status;
 }
@@ -451,8 +250,13 @@ bool TelemetryDatabase::pushTelBuff(const TelemetryData& data){
 /// @brief Consumer: Push a batch of telemetry data from inner & outer loop queues to the server's database. Python script pushes TX/RX database to main server.
 /// @param ring : Ring buffer 
 int TelemetryDatabase::popTelBuff(RingBuffer& ring){
+    if(db == nullptr) return -SQLITE_MISUSE;
     TelemetryData data;
     int count = 0;
+
+    if (ring.empty()) {
+        return 0;
+    }
 
     int status = sqlite3_exec(db, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr);
     if(status != SQLITE_OK) return -status;
@@ -477,20 +281,47 @@ int TelemetryDatabase::popTelBuff(RingBuffer& ring){
 /// @brief (Separate thread) Write database loop: pop & write ring buffer data to database. /// Note: separate thread from PAT control loops for faster timing
 /// @param node 
 int TelemetryDatabase::startTelLog(){
-    // switch (node){
-    //     case TX   :
-    //     case RX   :
-    //     case MAIN :
-
-    // }
-
-    while(!stopRequested){
-        popTelBuff(innerLoopRing);
-        popTelBuff(outerLoopRing);
-        sleep();
+    if(db == nullptr){
+        return SQLITE_MISUSE;
     }
-    while(popTelBuff(innerLoopRing) > 0){}
-    while(popTelBuff(outerLoopRing) > 0){}
+
+    // NOTE: do NOT reset stopRequested here -- if main calls stopTelLog() before
+    // this thread is scheduled, resetting it means the loop never exits and join() hangs.
+
+    while(!stopRequested.load(std::memory_order_acquire)){
+        int inner = popTelBuff(innerLoopRing);
+        int outer = popTelBuff(outerLoopRing);
+
+        // Log and keep going. A transient SQLITE_BUSY must not end telemetry
+        // for the whole run.
+        if(inner < 0 || outer < 0){
+            std::cerr << "Error: telemetry write failed: " << sqlite3_errmsg(db) << std::endl;
+        }
+
+        // Keep draining immediately if either ring supplied a complete batch.
+        if(inner < PUSH_BATCH_SIZE && outer < PUSH_BATCH_SIZE){
+            std::this_thread::sleep_for(std::chrono::milliseconds(FLUSH_INTERVAL_MS));
+        }
+    }
+
+    // Final drain
+    while(true){
+        int inner = popTelBuff(innerLoopRing);
+        int outer = popTelBuff(outerLoopRing);
+
+        if(inner <= 0 && outer <= 0){    // <=0 so an error can't spin forever
+            break;
+        }
+    }
+
+    std::fprintf(stderr, "[telemetry] dropped: inner=%u outer=%u\n", innerLoopRing.dropped(), outerLoopRing.dropped());
+
+    return SQLITE_OK;
+}
+
+/// @brief Request telemetry logging thread shutdown.
+void TelemetryDatabase::stopTelLog(){
+    stopRequested.store(true, std::memory_order_release);
 }
 
 

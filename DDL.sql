@@ -1,4 +1,5 @@
--- Updated: Aug 3, 2026
+-- Updated: Aug 22, 2026
+-- Author(s): Jumana Schmidt
 -- PRAGMA foreign_keys= ON;
 
 CREATE TABLE IF NOT EXISTS ServerNodeType ( -- TX, RX, or main: Which pi is this local database on?
@@ -21,7 +22,13 @@ CREATE TABLE IF NOT EXISTS InnerLoopTel (   -- fine tracking: PSD=position-sensi
     piezo_iteration_id INT,                 -- # of piezo loop iterations
     PSD_iteration_id INT,                   -- # of PSD loop iterations
 
-    time_utc_ns INTEGER NOT NULL,           -- wall clock
+    -- Loop timing --:
+    elapsed_us      REAL,     -- `time` in code: us since control loop start
+    loop_period_us  REAL,     -- us since the previous inner iteration (1/rate)
+    psd_age_us      REAL,     -- us between the PSD sample and this control iteration
+
+
+    time_utc_ns INTEGER,                    -- wall clock
 
     beam_locked INT,      -- 0 or 1: PSD detects beam (-1*PSD_sum_x > signal_threshold)
 
@@ -48,7 +55,7 @@ CREATE TABLE IF NOT EXISTS InnerLoopTel (   -- fine tracking: PSD=position-sensi
     PRIMARY KEY(node_type, instance_id, inner_loop_count),         -- composite primary key because instance run id # will be the same, but the loop counter keeps incrementing -> could switch out for time?
     FOREIGN KEY (node_type, instance_id) REFERENCES TestInstances(node_type, instance_id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS idxInner ON InnerLoopTel(instance_id, inner_iteration_id, time_utc_ns);     -- time complexity optimization: creates local copy of repeated data (probably already made index on primary key) -> could switch out iteration for time?
+CREATE INDEX IF NOT EXISTS idxInner ON InnerLoopTel(instance_id, inner_loop_count, time_utc_ns);     -- time complexity optimization: creates local copy of repeated data (probably already made index on primary key) -> could switch out iteration for time?
 
 
 CREATE TABLE IF NOT EXISTS OuterLoopTel (   -- coarse tracking: camera detection -> control gimbal via LQG
@@ -56,9 +63,16 @@ CREATE TABLE IF NOT EXISTS OuterLoopTel (   -- coarse tracking: camera detection
     instance_id INT NOT NULL,
     outer_loop_count INT NOT NULL,          -- frame_counts in code; # of iterations of outer loop
 
-    time_utc_ns INTEGER NOT NULL,           -- wall clock
+    time_utc_ns INTEGER,                    -- wall clock
     -- wall_time INT,
     -- time_us INT,
+
+    -- Loop timing --:
+    elapsed_s        REAL,    -- GlobalDuration.count()/1e6 : seconds since capture start
+    frame_period_us  REAL,    -- us since the previous frame (1/frame rate)
+    mean_fps         REAL,    -- already computed in main2.cpp
+    detect_us        REAL,    -- us spent in image processing / target detection
+    gimbal_cmd_us    REAL,    -- us spent in the serial write to the gimbal
 
     camera_locked INT,                      -- (target_sighted in code) 0 or 1: camera detects beam
     acquisition_counter INT,                -- # of frames spent reacquiring (camera detection errors)
@@ -97,7 +111,7 @@ CREATE TABLE IF NOT EXISTS OuterLoopTel (   -- coarse tracking: camera detection
     PRIMARY KEY(node_type, instance_id, outer_loop_count),
     FOREIGN KEY (node_type, instance_id) REFERENCES TestInstances(node_type, instance_id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS idxOuter ON OuterLoopTel(instance, outer_loop_count, time_utc_ns); -- time complexity optimization: creates local copy of repeated data (probably already made index on primary key)
+CREATE INDEX IF NOT EXISTS idxOuter ON OuterLoopTel(instance_id, outer_loop_count, time_utc_ns); -- time complexity optimization: creates local copy of repeated data (probably already made index on primary key)
 
 -- CREATE TABLE Events IF NOT EXISTS(
 --     beam_locked INT      -- 0 or 1: (-1*PSD_x > signal_threshold)
