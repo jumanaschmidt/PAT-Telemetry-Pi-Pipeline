@@ -2,13 +2,13 @@
  * @file PAT_database.cpp
  * @brief Minimal SQLite C/C++ API Wrapper & Pipeline Library for PAT Telemtery Database(s)
  * @authors Jumana Schmidt
- *  Updated: 08-22-2026
+ *  Updated: 08-25-2026
  * 
  * 
  * 
  */
 
- #include "PAT_database.hpp"
+ #include "telemetry.hpp"
 
 TelemetryDatabase::TelemetryDatabase(const std::string& filepathDb, const std::string& filepathDDL)
 {
@@ -17,13 +17,7 @@ TelemetryDatabase::TelemetryDatabase(const std::string& filepathDb, const std::s
         std::cerr << "Error: Failed to open database at " << filepathDb << "\n" << "SQL Error:" << sqlStatus << std::endl;
         return;
     }
-    /// NOTE:
-    // WAL: commit is an append, not a rollback-journal round trip, and the Python
-    // uplink can read while we write. synchronous=NORMAL means a commit does not
-    // fsync -- a power cut loses the last few commits but cannot corrupt the file.
-    sqlite3_exec(db, "PRAGMA journal_mode=WAL;"
-                     "PRAGMA synchronous=NORMAL;"
-                     "PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
+    sqlite3_exec(db, "PRAGMA journal_mode=WAL;" "PRAGMA synchronous=NORMAL;" "PRAGMA temp_store=MEMORY;", nullptr, nullptr, nullptr);
     sqlite3_busy_timeout(db, 5000);   // don't fail when Python holds a read lock
 
     initializeSchema(filepathDDL);
@@ -31,7 +25,7 @@ TelemetryDatabase::TelemetryDatabase(const std::string& filepathDb, const std::s
 
 TelemetryDatabase::~TelemetryDatabase()
 {
-    for(auto& kv : innerStatements) sqlite3_finalize(kv.second);            // Statements MUST be finalized before close, or sqlite3_close returns SQLITE_BUSY
+    for(auto& kv : innerStatements) sqlite3_finalize(kv.second);            // statements must be finalized before close, or sqlite3_close returns SQLITE_BUSY
     for(auto& kv : outerStatements) sqlite3_finalize(kv.second);
     innerStatements.clear();
     outerStatements.clear();
@@ -214,7 +208,7 @@ int TelemetryDatabase::upsertMetricData(const TelemetryData& data){
         return sqlite3_errcode(db);
     }
 
-    // Statements are reused forever, so every exit path below must leave this one clean.
+    // statements are reused
     sqlite3_reset(stmt);
     sqlite3_clear_bindings(stmt);
 
@@ -236,7 +230,40 @@ int TelemetryDatabase::upsertMetricData(const TelemetryData& data){
     return status == SQLITE_DONE ? SQLITE_OK : status;
 }
 
-/// @brief Producer: Push telemetry into its corresponding control loop ring buffer.
+/// @brief Initialize the node & test instance for this run. Call once before logging starts.
+void TelemetryDatabase::setRun(DatabaseLocation nodeType, sqlite3_int64 runId){
+    node = nodeType;
+    instanceId = runId;
+}
+
+/// @brief (Helper) Push single real metric (ex. errorX)
+bool TelemetryDatabase::pushReal(TelemetryTable table, sqlite3_int64 loopCount, const char* name, double value){
+    TelemetryData d{};
+    d.table             = table;
+    d.rowIdx.nodeType   = node;
+    d.rowIdx.instanceId = instanceId;
+    d.rowIdx.loopCount  = loopCount;
+    d.field.type        = SQLiteDataType::TYPE_REAL;
+    d.field.name        = name;
+    d.field.value.real  = value;
+    return pushTelBuff(d);
+}
+
+/// @brief (Helper) Push signle integer metric (ex. beam_locked)
+bool TelemetryDatabase::pushInt(TelemetryTable table, sqlite3_int64 loopCount, const char* name, sqlite3_int64 value){
+    TelemetryData d{};
+    d.table               = table;
+    d.rowIdx.nodeType     = node;
+    d.rowIdx.instanceId   = instanceId;
+    d.rowIdx.loopCount    = loopCount;
+    d.field.type          = SQLiteDataType::TYPE_INT;
+    d.field.name          = name;
+    d.field.value.integer = value;
+    return pushTelBuff(d);
+}
+
+
+/// @brief Producer: Push telemetry into its corresponding control loop ring buffer
 /// @param data : Telemetry metric to queue.
 /// @return true = successful; false if buffer is full.
 bool TelemetryDatabase::pushTelBuff(const TelemetryData& data){
@@ -285,7 +312,7 @@ int TelemetryDatabase::startTelLog(){
         return SQLITE_MISUSE;
     }
 
-    // NOTE: do NOT reset stopRequested here -- if main calls stopTelLog() before
+    // NOTE: do NOT reset stopRequested here
     // this thread is scheduled, resetting it means the loop never exits and join() hangs.
 
     while(!stopRequested.load(std::memory_order_acquire)){
@@ -309,7 +336,7 @@ int TelemetryDatabase::startTelLog(){
         int inner = popTelBuff(innerLoopRing);
         int outer = popTelBuff(outerLoopRing);
 
-        if(inner <= 0 && outer <= 0){    // <=0 so an error can't spin forever
+        if(inner <= 0 && outer <= 0){
             break;
         }
     }
@@ -323,5 +350,4 @@ int TelemetryDatabase::startTelLog(){
 void TelemetryDatabase::stopTelLog(){
     stopRequested.store(true, std::memory_order_release);
 }
-
 
