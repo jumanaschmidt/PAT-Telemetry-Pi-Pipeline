@@ -2,31 +2,34 @@
  * @file PAT_database.hpp
  * @brief Minimal SQLite C/C++ API Wrapper & Pipeline Library for PAT Telemtery Database(s)
  * @authors Jumana Schmidt
- * Updated: 08-22-2026
+ * Updated: 08-30-2026
  * 
  * 
- *  ┌ Rx ──────────────────────────────┐
-    │                                  │
-    │┌────────────┐                    │
-    ││ Inner Loop ├┐                   │
-    │└────────────┘│   ┌──────────────┐│
-    │              ├──▶│ Local SQLite │├┐
-    │┌────────────┐│   └──────────────┘││
-    ││ Outer Loop ├┘                   ││
-    │└────────────┘                    ││      ┌ Data Server ───────────────────────────────────────────────────┐
-    └──────────────────────────────────┘│      │                                          ┌────────────────────┐│
-                                        │Wifi  │┌───────────────┐    ┌───────────────┐    │ Data Visualization ││
-    ┌ Tx ──────────────────────────────┐├─────▶││ Python Server ├───▶│ Remote SQLite ├───▶│       Server       ││
-    │                                  ││      │└───────────────┘    └───────────────┘    └────────────────────┘│
-    │┌────────────┐                    ││      └────────────────────────────────────────────────────────────────┘
-    ││ Inner Loop ├┐                   ││
-    │└────────────┘│   ┌──────────────┐││
-    │              ├──▶│ Local SQLite │├┘
-    │┌────────────┐│   └──────────────┘│
-    ││ Outer Loop ├┘                   │
-    │└────────────┘                    │
-    └──────────────────────────────────┘
+ *  ┌ Rx ──────────────────────────────────────┐
+    │                                          │
+    │┌────────────┐  ┌──────┐                  │
+    ││ Inner Loop ├─▶│ Ring ├┐                 │
+    │└────────────┘  └──────┘│  ┌─────────────┐│
+    │                        ├─▶│ Local SQLite│├┐
+    │┌────────────┐  ┌──────┐│  └─────────────┘││
+    ││ Outer Loop ├─▶│ Ring ├┘                 ││      ┌ Data Server ───────────────────────────────────────────────────┐
+    │└────────────┘  └──────┘                  ││      │                                          ┌────────────────────┐│
+    └──────────────────────────────────────────┘│Wifi  │┌───────────────┐    ┌───────────────┐    │ Data Visualization ││
+                                                ├─────▶││ Python Server ├───▶│ Remote SQLite ├───▶│       Server       ││
+    ┌ Tx ──────────────────────────────────────┐│      │└───────────────┘    └───────────────┘    └────────────────────┘│
+    │                                          ││      └────────────────────────────────────────────────────────────────┘
+    │┌────────────┐  ┌──────┐                  ││
+    ││ Inner Loop ├─▶│ Ring ├┐                 ││
+    │└────────────┘  └──────┘│  ┌─────────────┐││
+    │                        ├─▶│ Local SQLite│├┘
+    │┌────────────┐  ┌──────┐│  └─────────────┘│
+    ││ Outer Loop ├─▶│ Ring ├┘                 │
+    │└────────────┘  └──────┘                  │
+    └──────────────────────────────────────────┘
  
+ * 
+ * /// NOTE: Forwarder python script to main server/pi not included 
+ * 
  */
 
 
@@ -39,6 +42,7 @@
 #include <sqlite3.h>
 
 #include <array>
+#include <cmath>
 #include <atomic>
 #include <chrono>
 #include <fstream>
@@ -47,10 +51,18 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
+#include <time.h>
 
 #define PUSH_BATCH_SIZE     512
 #define RINGBUFF_SIZE       32768       // ring buffer size must be a power of 2
 #define FLUSH_INTERVAL_MS   20          // database thread sleep between drains
+
+/// @brief Wall clock in nanoseconds -- for the time_utc_ns column.
+inline sqlite3_int64 nowUtcNs(){
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    return static_cast<sqlite3_int64>(ts.tv_sec) * 1000000000LL + ts.tv_nsec;
+}
 
 enum class DatabaseLocation : uint8_t {
     TX, 
@@ -177,7 +189,9 @@ class TelemetryDatabase
 {
 private:
     sqlite3* db = nullptr;
-    DatabaseLocation node;
+    DatabaseLocation node = DatabaseLocation::TX;
+    sqlite3_int64 instanceId = 0;
+    std::atomic<uint32_t> nonFinite = 0;                                                // NaN/Inf values rejected by pushTelBuff
 
     RingBuffer innerLoopRing;
     RingBuffer outerLoopRing;
@@ -198,15 +212,17 @@ public:
     ~TelemetryDatabase();
 
     std::atomic<bool> stopRequested{false};
-    
-    int initializeSchema(const std:: string& DDLfilepath);
 
-    int upsertMetricData(const TelemetryData& data);                // Edit database: append new data
-    bool pushTelBuff(const TelemetryData& data);                    // Push data to local ring buffer queue
-    int popTelBuff(RingBuffer& ring);                               // Pop data from local ring buffer queue to db
     int startTelLog();                                              // Loop writing to database from ring buffer queue (calls popTelBuff)
     void stopTelLog();
+    
+    int initializeSchema(const std:: string& DDLfilepath);
+    void setRun(DatabaseLocation nodeType, sqlite3_int64 runId);    // node + instance are constant for a run
 
+    bool pushTelBuff(TelemetryTable table, sqlite3_int64 loopCount, const char* name, sqlite3_int64 value);     // Push data to local ring buffer queue: TYPE INT
+    bool pushTelBuff(TelemetryTable table, sqlite3_int64 loopCount, const char* name, double value);            // Push data to local ring buffer queue: TYPE REAL
+    int popTelBuff(RingBuffer& ring);                                                                           // Pop data from local ring buffer queue to db
+    int upsertMetricData(const TelemetryData& data);                // Edit database: append new data
 
 };
 

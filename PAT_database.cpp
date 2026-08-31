@@ -2,7 +2,7 @@
  * @file PAT_database.cpp
  * @brief Minimal SQLite C/C++ API Wrapper & Pipeline Library for PAT Telemtery Database(s)
  * @authors Jumana Schmidt
- *  Updated: 08-25-2026
+ * Updated: 08-30-2026
  * 
  * 
  * 
@@ -174,8 +174,7 @@ sqlite3_stmt* TelemetryDatabase::getMetricStatement(const TelemetryData& data){
     int status = sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr);
 
     if(status != SQLITE_OK){
-        std::cerr << "Error: prepare failed for \"" << data.field.name << "\": "
-                  << sqlite3_errmsg(db) << std::endl;
+        std::cerr << "Error: prepare failed for \"" << data.field.name << "\": " << sqlite3_errmsg(db) << std::endl;
         return nullptr;
     }
 
@@ -236,42 +235,39 @@ void TelemetryDatabase::setRun(DatabaseLocation nodeType, sqlite3_int64 runId){
     instanceId = runId;
 }
 
-/// @brief (Helper) Push single real metric (ex. errorX)
-bool TelemetryDatabase::pushReal(TelemetryTable table, sqlite3_int64 loopCount, const char* name, double value){
-    TelemetryData d{};
-    d.table             = table;
-    d.rowIdx.nodeType   = node;
-    d.rowIdx.instanceId = instanceId;
-    d.rowIdx.loopCount  = loopCount;
-    d.field.type        = SQLiteDataType::TYPE_REAL;
-    d.field.name        = name;
-    d.field.value.real  = value;
-    return pushTelBuff(d);
-}
-
-/// @brief (Helper) Push signle integer metric (ex. beam_locked)
-bool TelemetryDatabase::pushInt(TelemetryTable table, sqlite3_int64 loopCount, const char* name, sqlite3_int64 value){
+/// @brief Producer: Push telemetry into its corresponding control loop ring buffer /// WARNING: Only can push datatype INT or NULL
+/// @return true = queued; false = buffer full
+bool TelemetryDatabase::pushTelBuff(TelemetryTable table, sqlite3_int64 loopCount, const char* name, sqlite3_int64 value){
     TelemetryData d{};
     d.table               = table;
     d.rowIdx.nodeType     = node;
     d.rowIdx.instanceId   = instanceId;
     d.rowIdx.loopCount    = loopCount;
-    d.field.type          = SQLiteDataType::TYPE_INT;
     d.field.name          = name;
+    d.field.type          = SQLiteDataType::TYPE_INT;
     d.field.value.integer = value;
-    return pushTelBuff(d);
+
+    return (table == TelemetryTable::Inner ? innerLoopRing : outerLoopRing).pushRingBuff(d);
 }
 
-
-/// @brief Producer: Push telemetry into its corresponding control loop ring buffer
-/// @param data : Telemetry metric to queue.
-/// @return true = successful; false if buffer is full.
-bool TelemetryDatabase::pushTelBuff(const TelemetryData& data){
-    if(data.table == TelemetryTable::Inner){
-        return innerLoopRing.pushRingBuff(data);
+/// @brief Producer: Push telemetry into its corresponding control loop ring buffer /// WARNING: Only can push datatype REAL or NULL
+/// @return true = queued; false = buffer full, or value was NaN/Inf
+bool TelemetryDatabase::pushTelBuff(TelemetryTable table, sqlite3_int64 loopCount, const char* name, double value){
+    if(!std::isfinite(value)){
+        nonFinite.fetch_add(1, std::memory_order_relaxed);
+        return false;
     }
 
-    return outerLoopRing.pushRingBuff(data);
+    TelemetryData d{};
+    d.table             = table;
+    d.rowIdx.nodeType   = node;
+    d.rowIdx.instanceId = instanceId;
+    d.rowIdx.loopCount  = loopCount;
+    d.field.name        = name;
+    d.field.type        = SQLiteDataType::TYPE_REAL;
+    d.field.value.real  = value;
+
+    return (table == TelemetryTable::Inner ? innerLoopRing : outerLoopRing).pushRingBuff(d);
 }
 
 /// @brief Consumer: Push a batch of telemetry data from inner & outer loop queues to the server's database. Python script pushes TX/RX database to main server.
@@ -325,7 +321,7 @@ int TelemetryDatabase::startTelLog(){
             std::cerr << "Error: telemetry write failed: " << sqlite3_errmsg(db) << std::endl;
         }
 
-        // Keep draining immediately if either ring supplied a complete batch.
+        // Keep draining immediately if either ring supplied a complete batch
         if(inner < PUSH_BATCH_SIZE && outer < PUSH_BATCH_SIZE){
             std::this_thread::sleep_for(std::chrono::milliseconds(FLUSH_INTERVAL_MS));
         }
@@ -341,8 +337,7 @@ int TelemetryDatabase::startTelLog(){
         }
     }
 
-    std::fprintf(stderr, "[telemetry] dropped: inner=%u outer=%u\n", innerLoopRing.dropped(), outerLoopRing.dropped());
-
+    std::fprintf(stderr, "[telemetry] dropped: inner=%u outer=%u non-finite=%u\n", innerLoopRing.dropped(), outerLoopRing.dropped(), nonFinite.load(std::memory_order_relaxed));
     return SQLITE_OK;
 }
 
